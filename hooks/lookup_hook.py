@@ -175,13 +175,22 @@ DEFAULTS = {
     "request_ttl_sec": 900,
     "result_ttl_sec": 900,
     "result_settle_calls": 60,
+    # ── 自我推进引擎（v0.11）：阶段任务表 DAG + 后台事件消费 + Stop 自动续推 ──
+    # auto_advance 默认开，但仅当当前会话存在活跃 plans/plan_<sid>.json 或待消费
+    # events/evt_*.json 时生效；普通对话零开销、零干扰。契约见 hooks/AUTO_ADVANCE.md。
+    "auto_advance": True,
+    "auto_max_continues": 8,
+    "auto_max_stage_retries": 2,
+    "auto_event_ttl_sec": 900,
+    "auto_monitor_idle_sec": 300,
+    "auto_monitor_max_events": 100,
 }
 
 for _k, _v in _SPEC.items():
     if _k in DEFAULTS:
         DEFAULTS[_k] = _v
 
-BOOL_KEYS = {"enabled", "stop_check", "clock_tick", "llm_review", "edit_foldback", "adaptive", "drift_check", "lessons", "lesson_guard", "clock_tick_backoff", "deliver_review", "round_replan", "step_replan", "show_to_user"}
+BOOL_KEYS = {"enabled", "stop_check", "clock_tick", "llm_review", "edit_foldback", "adaptive", "drift_check", "lessons", "lesson_guard", "clock_tick_backoff", "deliver_review", "round_replan", "step_replan", "show_to_user", "auto_advance"}
 
 REVIEW_SYSTEM = (
     "你是 AI 编码代理的独立行为审查员。主代理看不到你的存在,你只依据给它的任务描述"
@@ -400,6 +409,205 @@ def format_review_result(res, steps_back, cfg=None):
     if rl:
         lines.append(rl)
     return "\n".join(lines)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# 自我推进引擎（v0.11）：阶段任务表 DAG + 后台/Monitor 事件消费 + Stop 自动续推
+# 契约见 hooks/AUTO_ADVANCE.md。与 lookup_runner.py / index.js 共用 state_dir()。
+# ─────────────────────────────────────────────────────────────────────────────
+
+def auto_plans_dir():
+    d = os.path.join(state_dir(), "plans")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def auto_events_dir():
+    d = os.path.join(state_dir(), "events")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+def auto_plan_path(sid):
+    return os.path.join(auto_plans_dir(), "plan_%s.json" % _id_safe(sid))
+
+
+def load_auto_plan(sid):
+    p = auto_plan_path(sid)
+    if not os.path.exists(p):
+        return None
+    try:
+        with open(p, encoding="utf-8") as f:
+            plan = json.load(f)
+        if isinstance(plan, dict) and plan.get("v") == 1 and isinstance(plan.get("stages"), list):
+            return plan
+    except Exception:
+        pass
+    return None
+
+
+def save_auto_plan(sid, plan):
+    p = auto_plan_path(sid)
+    tmp = "%s.tmp.%d.%s" % (p, os.getpid(), uuid.uuid4().hex[:8])
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(plan, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, p)
+        return True
+    except Exception:
+        _safe_rm(tmp)
+        return False
+
+
+def evaluate_auto_plan(plan, cfg):
+    """评估 DAG 任务表，返回 (action, stage_or_none, reason)。
+
+    action: done | advance | confirm | blocked | inactive | wait_deps
+    """
+    if not isinstance(plan, dict) or plan.get("status") != "active":
+        return "inactive", None, "inactive"
+    stages = plan.get("stages") or []
+    if not stages:
+        return "done", None, "no stages"
+    default_retries = int(cfg.get("auto_max_stage_retries", 2))
+    completed = {s.get("id") for s in stages if s.get("status") == "completed"}
+    if len(completed) == len(stages):
+        return "done", None, "all stages completed"
+    for s in stages:
+        if s.get("status") == "blocked":
+            return "blocked", s, s.get("note") or ("阶段 %s 已阻塞" % s.get("name", s.get("id")))
+        if s.get("status") == "failed":
+            limit = int(s.get("max_retries", default_retries))
+            if int(s.get("retries", 0)) >= limit:
+                return "blocked", s, "阶段 %s 失败重试已达上限 (%d/%d)" % (
+                    s.get("name", s.get("id")), int(s.get("retries", 0)), limit)
+    for s in stages:
+        st = s.get("status", "pending")
+        if st == "in_progress":
+            if s.get("require_confirm"):
+                return "confirm", s, "阶段 %s 需要用户确认" % s.get("name", s.get("id"))
+            return "advance", s, "继续阶段 %s" % s.get("name", s.get("id"))
+        if st in ("pending", "failed"):
+            deps = s.get("depends_on") or []
+            if all(d in completed for d in deps):
+                if s.get("require_confirm"):
+                    return "confirm", s, "阶段 %s 执行前需要用户确认" % s.get("name", s.get("id"))
+                return "advance", s, "进入阶段 %s" % s.get("name", s.get("id"))
+    return "wait_deps", None, "无就绪阶段（依赖未满足）"
+
+
+def take_auto_events(state, cfg, now):
+    """扫 events/ 取回属于本会话且未过期的后台/Monitor 事件，消费后删除。"""
+    if not cfg.get("enabled") or not cfg.get("auto_advance"):
+        return []
+    d = auto_events_dir()
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return []
+    sid = state.get("session_id", "default")
+    ttl = float(cfg.get("auto_event_ttl_sec", 900))
+    events = []
+    for name in names:
+        if not (name.startswith("evt_") and name.endswith(".json")):
+            continue
+        p = os.path.join(d, name)
+        try:
+            with open(p, encoding="utf-8") as f:
+                evt = json.load(f)
+        except Exception:
+            _safe_rm(p)
+            continue
+        if not isinstance(evt, dict):
+            _safe_rm(p)
+            continue
+        if evt.get("session_id") and str(evt["session_id"]) != str(sid):
+            continue
+        created_at = evt.get("created_at")
+        try:
+            created_f = float(created_at)
+        except Exception:
+            _safe_rm(p)
+            continue
+        if now - created_f > ttl:
+            _safe_rm(p)
+            continue
+        events.append(evt)
+        _safe_rm(p)
+    events.sort(key=lambda e: float(e.get("created_at", 0)))
+    return events
+
+
+def format_auto_events(events):
+    if not events:
+        return ""
+    lines = ["⚡ 【AI 抬头 · 自我推进事件】收到 %d 条后台/Monitor 事件:" % len(events)]
+    for e in events[:10]:
+        kind = e.get("kind", "event")
+        stage = e.get("stage") or ""
+        prefix = "[%s%s] " % (kind, ("/" + stage) if stage else "")
+        body = e.get("summary") or e.get("line") or kind
+        extra = ""
+        if e.get("log_path"):
+            extra = " (日志: %s)" % e["log_path"]
+        lines.append("- %s%s%s" % (prefix, body[:180], extra))
+    if len(events) > 10:
+        lines.append("- … 其余 %d 条已折叠，请直接查看对应日志。" % (len(events) - 10))
+    lines.append("→ 请依据以上事件推进下一阶段、处理失败或更新任务表状态。")
+    return "\n".join(lines)
+
+
+def format_plan_anchor(plan, cfg):
+    if not isinstance(plan, dict) or plan.get("status") != "active":
+        return ""
+    stages = plan.get("stages") or []
+    done = sum(1 for s in stages if s.get("status") == "completed")
+    action, stage, reason = evaluate_auto_plan(plan, cfg)
+    nxt = ""
+    if stage:
+        nxt = "，当前/下一阶段: [%s] %s" % (stage.get("id"), stage.get("name"))
+    return "🚀 【AI 抬头 · 自我推进任务表】进度 %d/%d（%s%s）。完成后请用 lookup_runner.py plan advance 更新阶段状态。" % (
+        done, len(stages), action, nxt)
+
+
+def build_auto_advance_prompt(state, cfg, plan, stage, events):
+    parts = []
+    if events:
+        parts.append(format_auto_events(events))
+    cont = state.get("auto_continues", 0)
+    max_cont = int(cfg.get("auto_max_continues", 8))
+    if isinstance(plan, dict) and stage is not None:
+        stages = plan.get("stages") or []
+        done = sum(1 for s in stages if s.get("status") == "completed")
+        lines = [
+            "🚀 【AI 抬头 · 自我推进】自动续推 (%d/%d)，任务表进度 %d/%d。" % (
+                cont, max_cont, done, len(stages)),
+            "下一阶段: [%s] %s (当前状态: %s)" % (
+                stage.get("id"), stage.get("name"), stage.get("status")),
+        ]
+        if stage.get("command"):
+            lines.append("参考命令: `%s`" % stage["command"])
+        if stage.get("done_when"):
+            lines.append("验收标准: %s" % stage["done_when"])
+        if stage.get("status") == "failed":
+            limit = int(stage.get("max_retries", cfg.get("auto_max_stage_retries", 2)))
+            lines.append("重试进度: 第 %d/%d 次失败后重试——请先分析根因、调整参数/方案后再执行，勿原样重跑。" % (
+                int(stage.get("retries", 0)), limit))
+        lines.append("→ 请直接推进该阶段；完成后执行 `lookup_runner.py plan advance --stage %s --status completed`，若遇阻塞请标记 `blocked` 并向用户汇报。" % stage.get("id"))
+        parts.append("\n".join(lines))
+    elif events:
+        parts.append("🚀 【AI 抬头 · 自我推进】自动续推 (%d/%d)：后台事件已到达，请根据事件继续推进后续步骤。" % (
+            cont, max_cont))
+    rl = report_line(cfg)
+    if rl:
+        parts.append(rl)
+    return "\n\n".join(p for p in parts if p)
 
 
 def kind_cooldown(cfg, kind, base):
@@ -778,6 +986,7 @@ def new_state(sid, now):
         "replan_rounds": 0,
         "calls_at_replan": 0,
         "replans": 0,
+        "auto_continues": 0,
     }
 
 
@@ -1042,6 +1251,7 @@ def reset_stretch(state, cfg, now):
     state["recent_cmds"] = []
     state["clock_interval"] = 0
     state["reminders"] = 0
+    state["auto_continues"] = 0
     # 注意:这里绝不能动 last_reminder_at / last_fail_reminder_at。
     # 证据窗口(上面清零的那些)已经保证新回合不可能"立刻触发",而把冷却基准
     # 拉到 now 会给每个新回合装填一个完整的 cooldown_sec 静默窗——回合开头
@@ -1606,7 +1816,13 @@ def handle_post_use(cfg, data, state, now):
     # 注意：只注入、**不提前 return**——否则本次调用进不了 recent_log，
     # 材料会与实际调用序列脱节（tool_calls 已 +1，日志却没有这条）。
     pending_verdicts = take_review_results(state, cfg, now) if cfg.get("deliver_review") else []
-    carried = "\n".join(pending_verdicts) if pending_verdicts else ""
+    auto_events = take_auto_events(state, cfg, now)
+    carried_parts = []
+    if auto_events:
+        carried_parts.append(format_auto_events(auto_events))
+    if pending_verdicts:
+        carried_parts.extend(pending_verdicts)
+    carried = "\n".join(carried_parts) if carried_parts else ""
 
     def emit(text):
         """带上前一次捎带的独立审查结论一起输出(有则拼在前)。
@@ -1833,7 +2049,13 @@ def handle_post_fail(cfg, data, state, now):
         state["cmd_fail_interleaves"] = 0
     state["last_was_cmd_fail"] = bool(cur_norm)
     pending_verdicts = take_review_results(state, cfg, now) if cfg.get("deliver_review") else []
-    carried = "\n".join(pending_verdicts) if pending_verdicts else ""
+    auto_events = take_auto_events(state, cfg, now)
+    carried_parts = []
+    if auto_events:
+        carried_parts.append(format_auto_events(auto_events))
+    if pending_verdicts:
+        carried_parts.extend(pending_verdicts)
+    carried = "\n".join(carried_parts) if carried_parts else ""
 
     def emit_fail(t):
         if carried:
@@ -1926,6 +2148,15 @@ def handle_prompt(cfg, data, state, now):
         lt = lessons_text(state, cfg)
         if lt:
             parts.append(lt)
+    # 自我推进：回合开始时捎带待消费事件与活跃任务表进度锚点
+    if cfg.get("enabled") and cfg.get("auto_advance"):
+        auto_events = take_auto_events(state, cfg, now)
+        if auto_events:
+            parts.append(format_auto_events(auto_events))
+        plan = load_auto_plan(state.get("session_id", "default"))
+        anchor = format_plan_anchor(plan, cfg) if plan else ""
+        if anchor:
+            parts.append(anchor)
     if parts:
         out = {
             "hookSpecificOutput": {
@@ -1943,27 +2174,60 @@ def handle_prompt(cfg, data, state, now):
 
 def handle_stop(cfg, data, state, now):
     state["last_event_at"] = now
-    if not cfg["stop_check"] or not cfg["enabled"]:
+    if not cfg["enabled"]:
         return None
-    if state.get("stop_blocks", 0) >= 2:
+    if cfg["stop_check"] and state.get("stop_blocks", 0) < 2:
+        if (state["edits"] == 0
+                and state["tool_calls"] >= cfg["stop_min_calls"]
+                and fmt_minutes(state, now) >= cfg["long_run_minutes"]):
+            elapsed = fmt_minutes(state, now)
+            state["stop_blocks"] = state.get("stop_blocks", 0) + 1
+            reset_stretch(state, cfg, now)
+            reason = "\n".join([
+                "🔔 【AI 抬头 · 结束前审查】这轮会话累计 {c} 次工具调用、约 {m:.0f} 分钟,"
+                "但没有任何文件被修改。在结束回复之前,请先:".format(
+                    c=state["tool_calls"], m=elapsed),
+                "1. 明确向用户汇报:你做了什么尝试、卡在哪里、下一步建议是什么;",
+                "2. 如果还有未完成的检查,先完成再结束;",
+                "3. 不要默默结束一段没有产出的长时间运行。",
+            ])
+            rl = report_line(cfg)
+            if rl:
+                reason += "\n" + rl
+            return stop_output(reason)
+
+    # ── 自我推进引擎（v0.11）：有待消费事件或就绪阶段时，自动续推下一阶段 ──
+    if not cfg.get("auto_advance"):
         return None
-    if (state["edits"] == 0
-            and state["tool_calls"] >= cfg["stop_min_calls"]
-            and fmt_minutes(state, now) >= cfg["long_run_minutes"]):
-        elapsed = fmt_minutes(state, now)
-        state["stop_blocks"] = state.get("stop_blocks", 0) + 1
-        reset_stretch(state, cfg, now)
-        reason = "\n".join([
-            "🔔 【AI 抬头 · 结束前审查】这轮会话累计 {c} 次工具调用、约 {m:.0f} 分钟,"
-            "但没有任何文件被修改。在结束回复之前,请先:".format(
-                c=state["tool_calls"], m=elapsed),
-            "1. 明确向用户汇报:你做了什么尝试、卡在哪里、下一步建议是什么;",
-            "2. 如果还有未完成的检查,先完成再结束;",
-            "3. 不要默默结束一段没有产出的长时间运行。",
-        ])
-        rl = report_line(cfg)
-        if rl:
-            reason += "\n" + rl
+    sid = state.get("session_id", "default")
+    events = take_auto_events(state, cfg, now)
+    plan = load_auto_plan(sid)
+    if not events and (not plan or plan.get("status") != "active"):
+        return None
+
+    # 刹车优先于油门：空跑升级末档或正处于失败循环时，停止自动续推，交还给用户
+    if (state.get("reminders", 0) >= cfg.get("escalate_after_reminders", 3)
+            or state.get("fail_streak", 0) >= cfg.get("fail_streak_threshold", 3)):
+        return None
+
+    max_cont = int(cfg.get("auto_max_continues", 8))
+    if state.get("auto_continues", 0) >= max_cont:
+        return None
+
+    action, stage, _reason = evaluate_auto_plan(plan, cfg) if plan else ("inactive", None, "")
+    if action == "done" and plan is not None:
+        plan["status"] = "completed"
+        save_auto_plan(sid, plan)
+
+    if action in ("blocked", "confirm"):
+        return None
+
+    if events or action == "advance":
+        state["auto_continues"] = state.get("auto_continues", 0) + 1
+        reason = build_auto_advance_prompt(
+            state, cfg, plan if action == "advance" else None,
+            stage if action == "advance" else None, events,
+        )
         return stop_output(reason)
     return None
 
@@ -2030,6 +2294,13 @@ def handle_status(cfg, argv):
         rr=state.get("replans", 0)))
     recent = [c["n"] for c in state.get("recent_cmds", [])][-5:]
     print("  最近命令 : {r}".format(r=" | ".join(recent) or "无"))
+    plan = load_auto_plan(state.get("session_id", sid))
+    if plan:
+        stages = plan.get("stages") or []
+        done = sum(1 for s in stages if s.get("status") == "completed")
+        print("  自我推进 : 状态 {st} ({d}/{t} 阶段完成), 本回合已续推 {c}/{m} 次".format(
+            st=plan.get("status"), d=done, t=len(stages),
+            c=state.get("auto_continues", 0), m=cfg.get("auto_max_continues", 8)))
     print("  判定     : {j}".format(j=judgment(state, cfg)))
     return 0
 

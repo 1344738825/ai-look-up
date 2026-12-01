@@ -687,6 +687,125 @@ def _p_lesson_guard_hits(gh):
             bool(out_warn and out_warn.get("decision") != "block" and "坑位预警" in str(out_warn)))
 
 
+def _p_auto_max_continues(mc):
+    """阈值 mc：连续 Stop 自动续推恰好在 mc 次封顶。"""
+    sid = "bamc-%d" % mc
+    d = _tempfile.mkdtemp(prefix="bamc-")
+    old_env = os.environ.get("LOOKUP_STATE_DIR")
+    os.environ["LOOKUP_STATE_DIR"] = d
+    try:
+        plan = {
+            "v": 1, "session_id": sid, "goal": "g", "status": "active",
+            "stages": [{"id": "s1", "name": "阶段一", "status": "pending", "depends_on": []}],
+        }
+        lk.save_auto_plan(sid, plan)
+        cfg = _cfg(stop_check=False, auto_advance=True, auto_max_continues=mc)
+        st = lk.new_state(sid, 1000.0)
+        fires = 0
+        for i in range(mc + 3):
+            o = lk.handle_stop(cfg, {}, st, 1010.0 + i)
+            if o and o.get("decision") == "block":
+                fires += 1
+        return fires
+    finally:
+        if old_env is None:
+            os.environ.pop("LOOKUP_STATE_DIR", None)
+        else:
+            os.environ["LOOKUP_STATE_DIR"] = old_env
+        _sh.rmtree(d, ignore_errors=True)
+
+
+def _p_auto_max_stage_retries(mr):
+    """阈值 mr：retries=mr-1 时仍可重试推进(advance)，retries=mr 时阻断(blocked)。"""
+    plan_ok = {
+        "v": 1, "status": "active",
+        "stages": [{"id": "s1", "name": "s1", "status": "failed", "retries": mr - 1, "depends_on": []}],
+    }
+    plan_stop = {
+        "v": 1, "status": "active",
+        "stages": [{"id": "s1", "name": "s1", "status": "failed", "retries": mr, "depends_on": []}],
+    }
+    a1, _, _ = lk.evaluate_auto_plan(plan_ok, _cfg(auto_max_stage_retries=mr))
+    a2, _, _ = lk.evaluate_auto_plan(plan_stop, _cfg(auto_max_stage_retries=mr))
+    return (a1, a2)
+
+
+def _p_auto_event_ttl_sec(ttl):
+    """事件创建于 50s 前：ttl=100 时可消费(1)，ttl=10 时过期作废(0)。"""
+    sid = "baet-%d" % ttl
+    d = _tempfile.mkdtemp(prefix="baet-")
+    old_env = os.environ.get("LOOKUP_STATE_DIR")
+    os.environ["LOOKUP_STATE_DIR"] = d
+    try:
+        now = 2000.0
+        ev_dir = lk.auto_events_dir()
+        with open(os.path.join(ev_dir, "evt_probe.json"), "w", encoding="utf-8") as f:
+            _json.dump({
+                "v": 1, "event_id": "probe", "session_id": sid, "kind": "task_done",
+                "summary": "done", "created_at": now - 50.0,
+            }, f)
+        evts = lk.take_auto_events(lk.new_state(sid, now), _cfg(auto_event_ttl_sec=ttl), now)
+        return len(evts)
+    finally:
+        if old_env is None:
+            os.environ.pop("LOOKUP_STATE_DIR", None)
+        else:
+            os.environ["LOOKUP_STATE_DIR"] = old_env
+        _sh.rmtree(d, ignore_errors=True)
+
+
+def _p_auto_monitor_idle_sec(idle_val):
+    """spec auto_monitor_idle_sec 传入 lookup_runner.run_monitor 生效。"""
+    import importlib.util as _iu
+    rspec = _iu.spec_from_file_location("lkr_idle", os.path.join(ROOT, "hooks", "lookup_runner.py"))
+    R = _iu.module_from_spec(rspec)
+    rspec.loader.exec_module(R)
+    d = _tempfile.mkdtemp(prefix="bami-")
+    old_env = os.environ.get("LOOKUP_STATE_DIR")
+    os.environ["LOOKUP_STATE_DIR"] = d
+    orig = R.load_spec
+    try:
+        R.load_spec = lambda: {"auto_monitor_idle_sec": idle_val, "auto_monitor_max_events": 10}
+        log_p = os.path.join(d, "empty.log")
+        open(log_p, "w", encoding="utf-8").write("x\n")
+        meta = R.run_monitor("sid-mi", "m1", log_p, from_start=True, poll_sec=0.05)
+        return (meta.get("stop_reason"), meta.get("idle_sec"))
+    finally:
+        R.load_spec = orig
+        if old_env is None:
+            os.environ.pop("LOOKUP_STATE_DIR", None)
+        else:
+            os.environ["LOOKUP_STATE_DIR"] = old_env
+        _sh.rmtree(d, ignore_errors=True)
+
+
+def _p_auto_monitor_max_events(cap_val):
+    """spec auto_monitor_max_events 传入 lookup_runner.run_monitor 封顶事件数。"""
+    import importlib.util as _iu
+    rspec = _iu.spec_from_file_location("lkr_cap", os.path.join(ROOT, "hooks", "lookup_runner.py"))
+    R = _iu.module_from_spec(rspec)
+    rspec.loader.exec_module(R)
+    d = _tempfile.mkdtemp(prefix="bamx-")
+    old_env = os.environ.get("LOOKUP_STATE_DIR")
+    os.environ["LOOKUP_STATE_DIR"] = d
+    orig = R.load_spec
+    try:
+        R.load_spec = lambda: {"auto_monitor_idle_sec": 2.0, "auto_monitor_max_events": cap_val}
+        log_p = os.path.join(d, "many.log")
+        with open(log_p, "w", encoding="utf-8") as f:
+            for i in range(10):
+                f.write("[STAGE] S_%d\n" % i)
+        meta = R.run_monitor("sid-mx", "m2", log_p, from_start=True, poll_sec=0.05)
+        return (meta.get("stop_reason"), meta.get("events_emitted"))
+    finally:
+        R.load_spec = orig
+        if old_env is None:
+            os.environ.pop("LOOKUP_STATE_DIR", None)
+        else:
+            os.environ["LOOKUP_STATE_DIR"] = old_env
+        _sh.rmtree(d, ignore_errors=True)
+
+
 # 每键一条行为断言，形式为 (探针, 锚定期望, 说明)：
 #   探针()      -> 观测值
 #   期望(观测值) -> 该观测值是否符合"键按文档语义生效"的**正向**预期
@@ -775,6 +894,16 @@ BEHAVIOR_KEYS = {
                          _eq((True, True)), "TTL 7 天:8 天前的坑位不再注入;TTL=0 永不过期仍注入"),
     "lesson_guard_hits": (lambda: _p_lesson_guard_hits(2),
                           _eq((True, True)), "阈值 2:hits=2 硬拦截(block),hits=1 仅软预警"),
+    "auto_max_continues": (lambda: _p_auto_max_continues(2),
+                           _eq(2), "续推上限 2：Stop 连续自动续推恰好封顶 2 次"),
+    "auto_max_stage_retries": (lambda: _p_auto_max_stage_retries(2),
+                               _eq(("advance", "blocked")), "重试上限 2：retries=1 允许重试，retries=2 阻断"),
+    "auto_event_ttl_sec": (lambda: (_p_auto_event_ttl_sec(100), _p_auto_event_ttl_sec(10)),
+                           _eq((1, 0)), "50s 前的事件：TTL 100 消费 1 条，TTL 10 过期丢弃"),
+    "auto_monitor_idle_sec": (lambda: _p_auto_monitor_idle_sec(0.25),
+                              _eq(("idle_timeout", 0.25)), "spec 空闲 0.25s → Monitor 按该值空闲停止"),
+    "auto_monitor_max_events": (lambda: _p_auto_monitor_max_events(3),
+                                _eq(("max_events", 3)), "spec 上限 3 → Monitor 推送 3 条后封顶停止"),
 }
 
 # 这些键的行为断言由 test/channel_check.py 覆盖（第三通道端到端），

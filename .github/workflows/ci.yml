@@ -22,9 +22,13 @@ jobs:
         with:
           python-version: "3.12"
       - name: compile
-        run: python -m py_compile hooks/lookup_hook.py hooks/lookup_watcher.py
+        run: python -m py_compile hooks/lookup_hook.py hooks/lookup_watcher.py hooks/lookup_runner.py
       - name: golden conformance (Python side)
         run: python test/golden_check.py
+        env:
+          PYTHONUNBUFFERED: "1"
+      - name: auto-advance engine end-to-end
+        run: python test/auto_advance_check.py
         env:
           PYTHONUNBUFFERED: "1"
       - name: lessons TTL

@@ -61,6 +61,12 @@ argument-hint: "[要调整的参数=新值, 或留空查看]"
 | `request_ttl_sec` | `900` | 请求单超过 N 秒未处理 → 写 error 结论再删 |
 | `result_ttl_sec` | `900` | 结论回来超过 N 秒 → 取回时作废 |
 | `result_settle_calls` | `60` | 结论对应位置距今超过 N 步 → 取回时作废 |
+| `auto_advance` | `true` | 自我推进总开关（仅在会话存在活跃任务表或后台事件时生效，普通对话零干扰） |
+| `auto_max_continues` | `8` | 单用户回合内 `Stop`/`turn/end` 最多连续自动续推次数（防失控硬上限） |
+| `auto_max_stage_retries` | `2` | 阶段默认最大自动重试次数（超限停机向用户汇报） |
+| `auto_event_ttl_sec` | `900` | 后台任务/Monitor 事件文件有效 TTL（秒） |
+| `auto_monitor_idle_sec` | `300` | Monitor 无匹配行自动空闲停止超时（秒） |
+| `auto_monitor_max_events` | `100` | 单次 Monitor 最大推送事件上限（防刷屏） |
 
 **用户指令处理:**
 

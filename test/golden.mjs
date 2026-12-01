@@ -4,7 +4,7 @@
  * Run: node test/golden.mjs
  */
 import assert from 'node:assert/strict';
-import { readFileSync, writeFileSync, readdirSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
+import { readFileSync, writeFileSync, readdirSync, existsSync, mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
@@ -58,6 +58,11 @@ const KEY_MAP = {
   request_ttl_sec: 'requestTtlSec',
   result_ttl_sec: 'resultTtlSec',
   result_settle_calls: 'resultSettleCalls',
+  auto_max_continues: 'autoMaxContinues',
+  auto_max_stage_retries: 'autoMaxStageRetries',
+  auto_event_ttl_sec: 'autoEventTtlSec',
+  auto_monitor_idle_sec: 'autoMonitorIdleSec',
+  auto_monitor_max_events: 'autoMonitorMaxEvents',
 };
 
 let fails = 0;
@@ -613,6 +618,70 @@ check('task4 只读重复：同 Grep / 同区间 Read 触发，裸 Read 静默',
   assert.ok(markerCount(g.agent, '原样执行') > 0, '相同 Grep 应判重复');
   assert.ok(markerCount(r.agent, '原样执行') > 0, '同文件同区间 Read 应判重复');
   assert.equal(markerCount(b.agent, '原样执行'), 0, '裸 Read 不得判重复');
+});
+
+// ── v0.11 自我推进引擎的 JS 侧断言 ───────────────────────────────────────
+check('v0.11 autoMaxStageRetries（retries<limit 允许重试，retries>=limit 阻断）', () => {
+  const planOk = {
+    v: 1, status: 'active',
+    stages: [{ id: 's1', name: 's1', status: 'failed', retries: 1, depends_on: [] }],
+  };
+  const planStop = {
+    v: 1, status: 'active',
+    stages: [{ id: 's1', name: 's1', status: 'failed', retries: 2, depends_on: [] }],
+  };
+  assert.equal(__test.evaluateAutoPlan(planOk, { autoMaxStageRetries: 2 }).action, 'advance');
+  assert.equal(__test.evaluateAutoPlan(planStop, { autoMaxStageRetries: 2 }).action, 'blocked');
+});
+
+check('v0.11 autoMaxContinues & autoEventTtlSec（turn/end 续推上限 + 刹车优先 + 事件 TTL）', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gl-auto-'));
+  process.env.LOOKUP_STATE_DIR = dir;
+  try {
+    const a = mkAgent({
+      clockTick: false, lessons: false, llmReview: false, adaptive: false,
+      stopCheck: false, autoAdvance: true, autoMaxContinues: 2, autoEventTtlSec: 60,
+    });
+    const sid = a.st().sessionId;
+    const planDir = join(dir, 'plans');
+    const evDir = join(dir, 'events');
+    mkdirSync(planDir, { recursive: true });
+    mkdirSync(evDir, { recursive: true });
+    const planPath = join(planDir, 'plan_' + sid + '.json');
+    writeFileSync(planPath, JSON.stringify({
+      v: 1, session_id: sid, goal: '自动推进', status: 'active',
+      stages: [{ id: 's1', name: '阶段一', status: 'pending', depends_on: [] }],
+    }), 'utf8');
+    a.turn();
+    a.turn();
+    a.turn();
+    assert.equal(markerCount(a.agent, '自动续推'), 2, 'autoMaxContinues=2 应恰好续推 2 次');
+    // 刹车优先：新回合重置配额后，若处于空跑末档则拒绝续推
+    a.msg();
+    assert.equal(a.st().autoContinues, 0, 'user/message 应重置 autoContinues');
+    a.st().reminders = 3;
+    const beforeBrake = markerCount(a.agent, '自动续推');
+    a.turn();
+    assert.equal(markerCount(a.agent, '自动续推'), beforeBrake, '空跑末档刹车必须覆盖自动续推');
+    // 事件 TTL：过期事件丢弃，新鲜事件被消费
+    const oldEvt = join(evDir, 'evt_old.json');
+    const newEvt = join(evDir, 'evt_new.json');
+    writeFileSync(oldEvt, JSON.stringify({
+      v: 1, event_id: 'old', session_id: sid, kind: 'task_done',
+      summary: '过期事件', created_at: Date.now() / 1000 - 300,
+    }), 'utf8');
+    writeFileSync(newEvt, JSON.stringify({
+      v: 1, event_id: 'new', session_id: sid, kind: 'task_done',
+      summary: '新鲜事件', created_at: Date.now() / 1000,
+    }), 'utf8');
+    const evts = __test.takeAutoEvents(a.st(), { ...__test.defaults, autoEventTtlSec: 60 }, Date.now());
+    assert.equal(evts.length, 1, '应仅消费未过期的 1 条事件');
+    assert.equal(evts[0].event_id, 'new');
+    assert.equal(existsSync(oldEvt), false, '过期事件应被清理');
+  } finally {
+    delete process.env.LOOKUP_STATE_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 await Promise.all(pending);

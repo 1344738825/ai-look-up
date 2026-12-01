@@ -4,7 +4,7 @@
  */
 import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
-import { writeFileSync, readFileSync, readdirSync, mkdtempSync, rmSync, existsSync } from 'node:fs';
+import { writeFileSync, readFileSync, readdirSync, mkdtempSync, mkdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { apply } from '../index.js';
@@ -656,6 +656,56 @@ const texts = (agent) =>
   assert.equal(blocked?.decision, 'block', 'exact repeat of a fail-loop command must be blocked');
   assert(blocked?.reason?.includes('坑位拦截'), 'block reason must identify the lesson guard');
   console.log('PASS  ctx.tools.guard blocks exact repeat of a fail-loop command');
+}
+
+// 30) v0.11 自我推进：tools/result 消费后台事件 + turn/end 自动续推 + 刹车优先
+{
+  const dir = mkdtempSync(join(tmpdir(), 'lookup-auto-dsh-'));
+  process.env.LOOKUP_STATE_DIR = dir;
+  try {
+    const { emit, makeAgent, stateOf } = makeHarness({
+      clockTick: false, lessons: false, llmReview: false, stopCheck: false,
+      autoAdvance: true, autoMaxContinues: 2,
+    });
+    const agent = makeAgent();
+    agent.session = { id: 'dsh-auto-1' };
+    emit('agent/created', agent);
+    // 先创建 events/plans 目录
+    mkdirSync(join(dir, 'events'), { recursive: true });
+    mkdirSync(join(dir, 'plans'), { recursive: true });
+    const evPath = join(dir, 'events', 'evt_done1.json');
+    writeFileSync(evPath, JSON.stringify({
+      v: 1, event_id: 'done1', session_id: 'dsh-auto-1', kind: 'task_done',
+      stage: 'build', summary: '构建完成 exit=0', created_at: Date.now() / 1000,
+    }), 'utf8');
+    emit('tools/result', exec(agent, 'Read', { file_path: 'b.txt' }), { isError: false });
+    assert(texts(agent).some((t) => t.includes('自我推进事件') && t.includes('构建完成')),
+      'tools/result 应消费并注入后台任务事件');
+    assert(!existsSync(evPath), '事件消费后应删除');
+
+    // 写入活跃任务表并触发 turn/end 自动续推
+    writeFileSync(join(dir, 'plans', 'plan_dsh-auto-1.json'), JSON.stringify({
+      v: 1, session_id: 'dsh-auto-1', goal: '双端推进', status: 'active',
+      stages: [
+        { id: 's1', name: '步骤一', status: 'completed', depends_on: [] },
+        { id: 's2', name: '步骤二', status: 'pending', depends_on: ['s1'], done_when: '测试通过' },
+      ],
+    }), 'utf8');
+    emit('session/event', agent.session, { type: 'turn/end' });
+    assert(texts(agent).some((t) => t.includes('自我推进') && t.includes('步骤二')),
+      'turn/end 应自动推进到就绪阶段 步骤二');
+    assert.equal(stateOf(agent).autoContinues, 1);
+
+    // 刹车优先：failStreak 达阈值时拒绝续推
+    stateOf(agent).failStreak = 3;
+    const before = agent.injected.length;
+    emit('session/event', agent.session, { type: 'turn/end' });
+    assert.equal(agent.injected.length, before, '失败循环刹车时不得自动续推');
+    console.log('PASS  v0.11 auto-advance drains events, continues on turn/end, and yields to brakes');
+  } finally {
+    delete process.env.LOOKUP_STATE_DIR;
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 console.log('ALL DSH SMOKE TESTS PASSED');

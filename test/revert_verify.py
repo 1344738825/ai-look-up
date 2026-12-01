@@ -413,6 +413,47 @@ verify(
 )
 
 # ═══════════════════════════════════════════════════════════════════════════
+# v0.11 自我推进引擎：核心安全防线（刹车优先、续推上限、事件会话隔离、TTL）
+# ═══════════════════════════════════════════════════════════════════════════
+verify(
+    "v0.11/Python: 刹车优先于油门失效（空跑末档/失败循环仍强行自动续推）",
+    HOOK,
+    '    if (state.get("reminders", 0) >= cfg.get("escalate_after_reminders", 3)\n'
+    '            or state.get("fail_streak", 0) >= cfg.get("fail_streak_threshold", 3)):\n'
+    '        return None',
+    '    if False:\n'
+    '        return None',
+    [PY, os.path.join(HERE, "auto_advance_check.py")],
+)
+
+verify(
+    "v0.11/Python: auto_max_continues 上限被绕过（无限续推风险）",
+    HOOK,
+    '    if state.get("auto_continues", 0) >= max_cont:\n'
+    '        return None',
+    '    if False:\n'
+    '        return None',
+    [PY, os.path.join(HERE, "auto_advance_check.py")],
+)
+
+verify(
+    "v0.11/Python: 后台事件会话隔离删除（串台消费其他会话事件）",
+    HOOK,
+    '        if evt.get("session_id") and str(evt["session_id"]) != str(sid):\n'
+    '            continue',
+    '        pass  # auto event isolation removed',
+    [PY, os.path.join(HERE, "auto_advance_check.py")],
+)
+
+verify(
+    "v0.11/JS: turn/end 刹车优先于油门失效",
+    INDEX,
+    "      if (st.reminders >= cfg.escalateAfterReminders || st.failStreak >= cfg.failStreakThreshold) return;",
+    "      if (false) return;",
+    [NODE, os.path.join(HERE, "dsh-smoke.mjs")],
+)
+
+# ═══════════════════════════════════════════════════════════════════════════
 print()
 proven = sum(1 for _, good, _ in results if good is True)
 skipped = sum(1 for _, good, _ in results if good is None)

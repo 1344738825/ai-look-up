@@ -90,6 +90,11 @@ const KEY_MAP = {
   request_ttl_sec: 'requestTtlSec',
   result_ttl_sec: 'resultTtlSec',
   result_settle_calls: 'resultSettleCalls',
+  auto_max_continues: 'autoMaxContinues',
+  auto_max_stage_retries: 'autoMaxStageRetries',
+  auto_event_ttl_sec: 'autoEventTtlSec',
+  auto_monitor_idle_sec: 'autoMonitorIdleSec',
+  auto_monitor_max_events: 'autoMonitorMaxEvents',
 };
 
 function loadSpec() {
@@ -176,6 +181,15 @@ const DEFAULTS = {
   requestTtlSec: 900,
   resultTtlSec: 900,
   resultSettleCalls: 60,
+  // ── 自我推进引擎（v0.11）：阶段任务表 DAG + 后台事件消费 + turn/end 自动续推 ──
+  // autoAdvance 默认开，但仅当当前会话存在活跃 plans/plan_<sid>.json 或待消费
+  // events/evt_*.json 时生效；普通对话零开销、零干扰。契约见 hooks/AUTO_ADVANCE.md。
+  autoAdvance: true,
+  autoMaxContinues: 8,
+  autoMaxStageRetries: 2,
+  autoEventTtlSec: 900,
+  autoMonitorIdleSec: 300,
+  autoMonitorMaxEvents: 100,
 };
 
 for (const [snake, v] of Object.entries(SPEC)) {
@@ -541,6 +555,7 @@ function freshState() {
     driftChecks: 0, lastDriftAt: 0, callsAtLastDrift: 0,
     clockInterval: 0,
     replanRounds: 0, callsAtReplan: 0, replans: 0,
+    autoContinues: 0,
   };
 }
 
@@ -558,6 +573,7 @@ function resetStretch(state, cfg, now) {
   // P2-2：reminders 必须在这里清零，否则同一会话累计 maxReminders 次后
   // 配额永久耗尽，用户开新任务也再无提醒（新任务静默失守）。
   state.reminders = 0;
+  state.autoContinues = 0;
   // 注意:这里绝不能动 lastReminderAt / lastFailReminderAt——证据窗口已清零,
   // 新回合本就不可能立刻触发;把冷却基准拉到 now 会给每个新回合装填一个
   // 完整的 cooldownSec 静默窗,回合开头 5 分钟内的空跑全部漏报。
@@ -966,6 +982,182 @@ function takeReviewResults(st, cfg, now) {
   return texts;
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// 自我推进引擎（v0.11）：阶段任务表 DAG + 后台/Monitor 事件消费 + turn/end 自动续推
+// 协议契约见 hooks/AUTO_ADVANCE.md。与 lookup_runner.py / lookup_hook.py 共用目录布局。
+// ─────────────────────────────────────────────────────────────────────────────
+
+function autoPlansDir() {
+  const d = join(channelStateDir(), 'plans');
+  try { mkdirSync(d, { recursive: true }); } catch { /* best-effort */ }
+  return d;
+}
+
+function autoEventsDir() {
+  const d = join(channelStateDir(), 'events');
+  try { mkdirSync(d, { recursive: true }); } catch { /* best-effort */ }
+  return d;
+}
+
+function autoPlanPath(sid) {
+  return join(autoPlansDir(), 'plan_' + idSafe(sid || 'default') + '.json');
+}
+
+function loadAutoPlan(sid) {
+  try {
+    const plan = JSON.parse(readFileSync(autoPlanPath(sid), 'utf8'));
+    if (plan && typeof plan === 'object' && plan.v === 1 && Array.isArray(plan.stages)) {
+      return plan;
+    }
+  } catch { /* no active plan */ }
+  return null;
+}
+
+function saveAutoPlan(sid, plan) {
+  const p = autoPlanPath(sid);
+  const tmp = p + '.tmp.' + process.pid + '.' + randomUUID().slice(0, 8);
+  try {
+    writeFileSync(tmp, JSON.stringify(plan, null, 1), 'utf8');
+    renameSync(tmp, p);
+    return true;
+  } catch {
+    safeUnlink(tmp);
+    return false;
+  }
+}
+
+function evaluateAutoPlan(plan, cfg) {
+  if (!plan || typeof plan !== 'object' || plan.status !== 'active') {
+    return { action: 'inactive', stage: null, reason: 'inactive' };
+  }
+  const stages = Array.isArray(plan.stages) ? plan.stages : [];
+  if (!stages.length) return { action: 'done', stage: null, reason: 'no stages' };
+  const defaultRetries = Number(cfg?.autoMaxStageRetries ?? 2);
+  const completed = new Set(stages.filter((s) => s?.status === 'completed').map((s) => s.id));
+  if (completed.size === stages.length) {
+    return { action: 'done', stage: null, reason: 'all stages completed' };
+  }
+  for (const s of stages) {
+    if (s?.status === 'blocked') {
+      return { action: 'blocked', stage: s, reason: s.note || ('阶段 ' + (s.name || s.id) + ' 已阻塞') };
+    }
+    if (s?.status === 'failed') {
+      const limit = Number(s.max_retries ?? defaultRetries);
+      if (Number(s.retries ?? 0) >= limit) {
+        return {
+          action: 'blocked',
+          stage: s,
+          reason: '阶段 ' + (s.name || s.id) + ' 失败重试已达上限 (' + Number(s.retries ?? 0) + '/' + limit + ')',
+        };
+      }
+    }
+  }
+  for (const s of stages) {
+    const st = s?.status || 'pending';
+    if (st === 'in_progress') {
+      if (s.require_confirm) {
+        return { action: 'confirm', stage: s, reason: '阶段 ' + (s.name || s.id) + ' 需要用户确认' };
+      }
+      return { action: 'advance', stage: s, reason: '继续阶段 ' + (s.name || s.id) };
+    }
+    if (st === 'pending' || st === 'failed') {
+      const deps = Array.isArray(s.depends_on) ? s.depends_on : [];
+      if (deps.every((d) => completed.has(d))) {
+        if (s.require_confirm) {
+          return { action: 'confirm', stage: s, reason: '阶段 ' + (s.name || s.id) + ' 执行前需要用户确认' };
+        }
+        return { action: 'advance', stage: s, reason: '进入阶段 ' + (s.name || s.id) };
+      }
+    }
+  }
+  return { action: 'wait_deps', stage: null, reason: '无就绪阶段（依赖未满足）' };
+}
+
+function takeAutoEvents(st, cfg, now) {
+  if (!cfg.enabled || !cfg.autoAdvance) return [];
+  let names;
+  try { names = readdirSync(autoEventsDir()); } catch { return []; }
+  const sid = st.sessionId || 'default';
+  const ttl = Number(cfg.autoEventTtlSec ?? 900);
+  const events = [];
+  for (const name of names) {
+    if (!name.startsWith('evt_') || !name.endsWith('.json')) continue;
+    const p = join(autoEventsDir(), name);
+    let evt;
+    try { evt = JSON.parse(readFileSync(p, 'utf8')); } catch { safeUnlink(p); continue; }
+    if (!evt || typeof evt !== 'object') { safeUnlink(p); continue; }
+    if (evt.session_id && String(evt.session_id) !== String(sid)) continue;
+    const createdAt = Number(evt.created_at);
+    if (!Number.isFinite(createdAt) || now / 1000 - createdAt > ttl) {
+      safeUnlink(p);
+      continue;
+    }
+    events.push(evt);
+    safeUnlink(p);
+  }
+  events.sort((a, b) => Number(a.created_at ?? 0) - Number(b.created_at ?? 0));
+  return events;
+}
+
+function formatAutoEvents(events) {
+  if (!events || !events.length) return '';
+  const lines = ['⚡ 【AI 抬头 · 自我推进事件】收到 ' + events.length + ' 条后台/Monitor 事件:'];
+  for (const e of events.slice(0, 10)) {
+    const kind = e.kind || 'event';
+    const stage = e.stage || '';
+    const prefix = '[' + kind + (stage ? '/' + stage : '') + '] ';
+    const body = String(e.summary || e.line || kind).slice(0, 180);
+    const extra = e.log_path ? ' (日志: ' + e.log_path + ')' : '';
+    lines.push('- ' + prefix + body + extra);
+  }
+  if (events.length > 10) {
+    lines.push('- … 其余 ' + (events.length - 10) + ' 条已折叠，请直接查看对应日志。');
+  }
+  lines.push('→ 请依据以上事件推进下一阶段、处理失败或更新任务表状态。');
+  return lines.join('\n');
+}
+
+function formatPlanAnchor(plan, cfg) {
+  if (!plan || typeof plan !== 'object' || plan.status !== 'active') return '';
+  const stages = Array.isArray(plan.stages) ? plan.stages : [];
+  const done = stages.filter((s) => s?.status === 'completed').length;
+  const { action, stage } = evaluateAutoPlan(plan, cfg);
+  const nxt = stage ? '，当前/下一阶段: [' + stage.id + '] ' + stage.name : '';
+  return '🚀 【AI 抬头 · 自我推进任务表】进度 ' + done + '/' + stages.length
+    + '（' + action + nxt + '）。完成后请用 lookup_runner.py plan advance 更新阶段状态。';
+}
+
+function buildAutoAdvancePrompt(st, cfg, plan, stage, events) {
+  const parts = [];
+  if (events && events.length) parts.push(formatAutoEvents(events));
+  const cont = st.autoContinues ?? 0;
+  const maxCont = Number(cfg.autoMaxContinues ?? 8);
+  if (plan && stage) {
+    const stages = Array.isArray(plan.stages) ? plan.stages : [];
+    const done = stages.filter((s) => s?.status === 'completed').length;
+    const lines = [
+      '🚀 【AI 抬头 · 自我推进】自动续推 (' + cont + '/' + maxCont + ')，任务表进度 ' + done + '/' + stages.length + '。',
+      '下一阶段: [' + stage.id + '] ' + stage.name + ' (当前状态: ' + stage.status + ')',
+    ];
+    if (stage.command) lines.push('参考命令: `' + stage.command + '`');
+    if (stage.done_when) lines.push('验收标准: ' + stage.done_when);
+    if (stage.status === 'failed') {
+      const limit = Number(stage.max_retries ?? cfg.autoMaxStageRetries ?? 2);
+      lines.push('重试进度: 第 ' + Number(stage.retries ?? 0) + '/' + limit
+        + ' 次失败后重试——请先分析根因、调整参数/方案后再执行，勿原样重跑。');
+    }
+    lines.push('→ 请直接推进该阶段；完成后执行 `lookup_runner.py plan advance --stage ' + stage.id
+      + ' --status completed`，若遇阻塞请标记 `blocked` 并向用户汇报。');
+    parts.push(lines.join('\n'));
+  } else if (events && events.length) {
+    parts.push('🚀 【AI 抬头 · 自我推进】自动续推 (' + cont + '/' + maxCont
+      + ')：后台事件已到达，请根据事件继续推进后续步骤。');
+  }
+  const rl = reportLine(cfg);
+  if (rl) parts.push(rl);
+  return parts.filter(Boolean).join('\n\n');
+}
+
 /**
  * Independent reviewer on the optional `llm` service. The stream chunk shape
  * (text blocks + terminal finish) follows the shipped auto-review plugin;
@@ -1088,7 +1280,9 @@ export function apply(ctx, config) {
   };
 
   ctx.on('agent/created', (agent) => {
-    state.set(agent, freshState());
+    const st = freshState();
+    if (agent?.session?.id) st.sessionId = String(agent.session.id);
+    state.set(agent, st);
     if (cfg.lessons) {
       const known = lessonsMessage(stateOf(agent), false, cfg);
       if (known) deliver(agent, ctx, known);
@@ -1172,25 +1366,58 @@ export function apply(ctx, config) {
           const known = lessonsMessage(st, st.promptResets % 5 === 0, cfg);
           if (known) deliver(agent, ctx, known);
         }
+        // 自我推进：回合开始时捎带待消费事件与活跃任务表进度锚点
+        if (cfg.enabled && cfg.autoAdvance) {
+          const autoEvents = takeAutoEvents(st, cfg, now);
+          if (autoEvents.length) deliver(agent, ctx, formatAutoEvents(autoEvents));
+          const plan = loadAutoPlan(st.sessionId || 'default');
+          const anchor = plan ? formatPlanAnchor(plan, cfg) : '';
+          if (anchor) deliver(agent, ctx, anchor);
+        }
         return;
       }
       // turn/end: wrap-up review for long, outputless sessions
-      if (!cfg.stopCheck || !cfg.enabled) return;
-      if (st.stopBlocks >= 2) return;
-      if (st.edits === 0 && st.toolCalls >= cfg.stopMinCalls
-          && minutesSince(st, now) >= cfg.longRunMinutes) {
-        st.stopBlocks += 1;
-        const elapsed = minutesSince(st, now);
-        resetStretch(st, cfg, now);
-        const text = [
-          '🔔 【AI 抬头 · 结束前审查】这轮会话累计 ' + st.toolCalls + ' 次工具调用、约 '
-            + elapsed.toFixed(0) + ' 分钟,但没有任何文件被修改。在结束回复之前,请先:',
-          '1. 明确向用户汇报:你做了什么尝试、卡在哪里、下一步建议是什么;',
-          '2. 如果还有未完成的检查,先完成再结束;',
-          '3. 不要默默结束一段没有产出的长时间运行。',
-          reportLine(cfg),
-        ].filter(Boolean).join('\n');
-        deliverOrReview(agent, st, 'stop-check', '会话结束时累计 ' + st.toolCalls + ' 次调用零修改', text);
+      if (!cfg.enabled) return;
+      if (cfg.stopCheck && st.stopBlocks < 2) {
+        if (st.edits === 0 && st.toolCalls >= cfg.stopMinCalls
+            && minutesSince(st, now) >= cfg.longRunMinutes) {
+          st.stopBlocks += 1;
+          const elapsed = minutesSince(st, now);
+          resetStretch(st, cfg, now);
+          const text = [
+            '🔔 【AI 抬头 · 结束前审查】这轮会话累计 ' + st.toolCalls + ' 次工具调用、约 '
+              + elapsed.toFixed(0) + ' 分钟,但没有任何文件被修改。在结束回复之前,请先:',
+            '1. 明确向用户汇报:你做了什么尝试、卡在哪里、下一步建议是什么;',
+            '2. 如果还有未完成的检查,先完成再结束;',
+            '3. 不要默默结束一段没有产出的长时间运行。',
+            reportLine(cfg),
+          ].filter(Boolean).join('\n');
+          deliverOrReview(agent, st, 'stop-check', '会话结束时累计 ' + st.toolCalls + ' 次调用零修改', text);
+          return;
+        }
+      }
+      // ── 自我推进引擎（v0.11）：有待消费事件或就绪阶段时自动续推 ──
+      if (!cfg.autoAdvance) return;
+      const sid = st.sessionId || 'default';
+      const autoEvents = takeAutoEvents(st, cfg, now);
+      const plan = loadAutoPlan(sid);
+      if (!autoEvents.length && (!plan || plan.status !== 'active')) return;
+      // 刹车优先于油门：空跑升级末档或失败循环时不自动续推，交还给用户
+      if (st.reminders >= cfg.escalateAfterReminders || st.failStreak >= cfg.failStreakThreshold) return;
+      if ((st.autoContinues ?? 0) >= Number(cfg.autoMaxContinues ?? 8)) return;
+      const ev = plan ? evaluateAutoPlan(plan, cfg) : { action: 'inactive', stage: null, reason: '' };
+      if (ev.action === 'done' && plan) {
+        plan.status = 'completed';
+        saveAutoPlan(sid, plan);
+      }
+      if (ev.action === 'blocked' || ev.action === 'confirm') return;
+      if (autoEvents.length || ev.action === 'advance') {
+        st.autoContinues = (st.autoContinues ?? 0) + 1;
+        const text = buildAutoAdvancePrompt(
+          st, cfg, ev.action === 'advance' ? plan : null,
+          ev.action === 'advance' ? ev.stage : null, autoEvents,
+        );
+        if (text) deliver(agent, ctx, text);
       }
     } catch (error) {
       ctx?.logger?.warn?.('[ai-look-up] session event handling failed: %o', error);
@@ -1219,6 +1446,11 @@ export function apply(ctx, config) {
       if (cfg.deliverReview) {
         const verdicts = takeReviewResults(st, cfg, now);
         if (verdicts.length) deliver(agent, ctx, verdicts.join('\n'));
+      }
+      // 自我推进事件取回:把后台命令完成 / Monitor 命中关键行捎带注入（同样不 return）。
+      if (cfg.enabled && cfg.autoAdvance) {
+        const autoEvents = takeAutoEvents(st, cfg, now);
+        if (autoEvents.length) deliver(agent, ctx, formatAutoEvents(autoEvents));
       }
 
       const tool = toolNameOf(exec);
@@ -1446,4 +1678,5 @@ export const __test = {
   checkLessonGuard, registerLesson, lessonsLedger,
   redeemLesson, buildReviewMaterial, nonShellRepeatSig,
   isSubstantiveGoal, updateGoals, extractErr,
+  evaluateAutoPlan, takeAutoEvents,
 };
