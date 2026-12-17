@@ -923,11 +923,12 @@ function deliverReviewRequest(cfg, st, now, kind, detail) {
     system: REVIEW_SYSTEM,
     material: buildReviewMaterial(st, cfg, now, kind, detail),
   };
+  const tmp = path + '.tmp.' + process.pid + '.' + randomUUID().slice(0, 8);
   try {
-    const tmp = path + '.tmp';
     writeFileSync(tmp, JSON.stringify(req, null, 1), 'utf8');
     renameSync(tmp, path);       // 原子落盘:watcher 不会读到半截文件
   } catch {
+    safeUnlink(tmp);
     return null;
   }
   return rid;

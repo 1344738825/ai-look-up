@@ -379,6 +379,12 @@ def cleanup_results(spec):
         p = os.path.join(d, name)
         res = _read_json(p)
         if not isinstance(res, dict):
+            try:
+                if now - os.path.getmtime(p) > ttl:
+                    os.remove(p)
+                    n += 1
+            except OSError:
+                pass
             continue
         if now - res.get("finished_at", now) > ttl:
             try:
@@ -407,16 +413,27 @@ def status_report():
     claimed = [n for n in os.listdir(d) if n.startswith("claimed_") and n.endswith(".json")]
     lock = os.path.join(d, "watcher.lock")
     holder = ""
+    holder_pid = 0
+    holder_bad = False
     if os.path.exists(lock):
         try:
             with open(lock, encoding="utf-8") as f:
                 holder = (f.read() or "").strip()
         except Exception:
             holder = "?"
+        try:
+            holder_pid = int(holder or 0)
+        except (TypeError, ValueError):
+            holder_bad = True
     cfg = load_cfg()
     print("投递目录: %s" % d)
-    print("  watcher 锁: %s" % ("PID " + holder + (" (活)" if _pid_alive(int(holder or 0)) else " (死)")
-                                 if holder else "无"))
+    if not holder:
+        lock_desc = "无"
+    elif holder_bad:
+        lock_desc = "损坏/无效 (%r)，视作未运行" % holder
+    else:
+        lock_desc = "PID " + holder + (" (活)" if _pid_alive(holder_pid) else " (死)")
+    print("  watcher 锁: %s" % lock_desc)
     print("  待处理请求: %d" % len(reqs))
     for r in reqs:
         print("    - %s [%s] %s" % (r.get("request_id"), r.get("kind"), r.get("detail", "")[:50]))

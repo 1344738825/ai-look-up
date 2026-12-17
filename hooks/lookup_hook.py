@@ -27,6 +27,7 @@ ai-look-up —— AI 抬头钩子(核心检测脚本)
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -372,6 +373,14 @@ def take_review_results(state, cfg, now):
             _safe_rm(p)
             continue
         # 闸2: 过期
+        try:
+            finished_at = float(res.get("finished_at", 0))
+        except (TypeError, ValueError):
+            _safe_rm(p)
+            continue
+        if not math.isfinite(finished_at):
+            _safe_rm(p)
+            continue
         if now - float(res.get("finished_at", 0)) > cfg.get("result_ttl_sec", 900):
             _safe_rm(p)
             continue
@@ -1042,30 +1051,6 @@ def save_state(sid, state):
                 os.remove(tmp)
             except OSError:
                 pass
-
-
-def _pid_alive(pid):
-    """探测 PID 是否存活。Windows 用 OpenProcess；POSIX 用 os.kill(pid, 0)。"""
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        try:
-            import ctypes
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            SYNCHRONIZE = 0x00100000
-            k32 = ctypes.windll.kernel32
-            h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
-            if h:
-                k32.CloseHandle(h)
-                return True
-            return False
-        except Exception:
-            return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except (OSError, ProcessLookupError):
-        return False
 
 
 class state_lock(object):

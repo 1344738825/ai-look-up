@@ -350,6 +350,60 @@ def t_post_fail_retrieves_verdict():
 check("真实路径:handle_post_fail 取回第三通道结论并附呈报指令", t_post_fail_retrieves_verdict)
 
 
+# ── 14) finished_at 非法：不抛异常且清理文件 ───────────────────────────────
+def t_bad_finished_at():
+    clean_channel()
+    st, now = fresh_state(reminders=5, tool_calls=42, prompt_resets=1)
+    rid = H.deliver_review_request(BASE_CFG, st, now, "long-run", "x")
+    st["tool_calls"] = 45
+    for bad in ("not-a-number", "NaN", "Infinity"):
+        with open(res_path(rid), "w", encoding="utf-8") as f:
+            json.dump({"session_id": "sessA", "prompt_resets": 1,
+                       "finished_at": bad, "tool_calls": 42, "verdict": "drifting",
+                       "reason": "r", "suggestion": "s", "detail": "x"}, f)
+        texts = H.take_review_results(st, BASE_CFG, now + 5)
+        assert texts == [], "finished_at=%r 必须作废，实际 %r" % (bad, texts)
+        assert not os.path.exists(res_path(rid)), "finished_at=%r 的结论文件应删除" % bad
+check("finished_at 非数值/非有限：不崩溃并清理", t_bad_finished_at)
+
+
+# ── 15) watcher --status 遇损坏锁文件不崩溃 ────────────────────────────────
+def t_status_corrupt_lock():
+    clean_channel()
+    import subprocess
+    lock = os.path.join(W.review_dir(), "watcher.lock")
+    with open(lock, "w", encoding="utf-8") as f:
+        f.write("?")
+    env = dict(os.environ, LOOKUP_STATE_DIR=SANDBOX)
+    p = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "hooks", "lookup_watcher.py"), "--status"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+    assert p.returncode == 0, "损坏锁文件下 --status 应正常返回: rc=%r %s" % (p.returncode, p.stderr)
+    assert "损坏" in p.stdout, "状态输出应如实标记损坏: " + p.stdout
+check("status 遇损坏 watcher.lock 不崩溃并标记异常", t_status_corrupt_lock)
+
+
+# ── 16) cleanup_results 清理过旧的损坏/非 dict 结论 ────────────────────────
+def t_cleanup_corrupt_results():
+    clean_channel()
+    import time as _time
+    d = W.review_dir()
+    p1 = os.path.join(d, "res_corrupt.json")
+    p2 = os.path.join(d, "res_non_dict.json")
+    with open(p1, "w", encoding="utf-8") as f:
+        f.write("not-json{")
+    with open(p2, "w", encoding="utf-8") as f:
+        f.write("[1, 2, 3]")
+    old = _time.time() - 5000          # 超过 2 * result_ttl_sec(900)
+    os.utime(p1, (old, old))
+    os.utime(p2, (old, old))
+    n = W.cleanup_results({"result_ttl_sec": 900})
+    assert not os.path.exists(p1), "过旧损坏 JSON 应清理: %s" % p1
+    assert not os.path.exists(p2), "过旧非 dict 结论应清理: %s" % p2
+    assert n >= 2, "cleanup_results 应计入清理数，实际 %d" % n
+check("cleanup_results 清理过旧损坏/非 dict 结论", t_cleanup_corrupt_results)
+
+
 shutil.rmtree(SANDBOX, ignore_errors=True)
 print()
 if FAILS:
