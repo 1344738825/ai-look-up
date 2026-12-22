@@ -130,6 +130,11 @@ DEFAULTS = {
     # A) 折返编辑检测:同一文件的内容回到先前见过的状态(改了又改回)= 原地打转
     "edit_foldback": True,
     "foldback_window": 5,
+    # 同文件短窗口高频重写检测(Issue #1):每次损坏重写都是新垃圾导致折返指纹永不命中,
+    # 且反复写盘会不断清零零产出计数——在短窗口内同文件连续修改达阈值即报警。
+    "rewrite_churn": True,
+    "rewrite_churn_window_sec": 300,
+    "rewrite_churn_count": 6,
     # C) 提醒有效性自适应:按历史有效率调整各类提醒的冷却(有效→更勤,无效→降噪)
     "adaptive": True,
     # 目标漂移巡检:每 N 次调用用独立审查者对照最初目标,抓"子任务喧宾夺主"
@@ -191,7 +196,7 @@ for _k, _v in _SPEC.items():
     if _k in DEFAULTS:
         DEFAULTS[_k] = _v
 
-BOOL_KEYS = {"enabled", "stop_check", "clock_tick", "llm_review", "edit_foldback", "adaptive", "drift_check", "lessons", "lesson_guard", "clock_tick_backoff", "deliver_review", "round_replan", "step_replan", "show_to_user", "auto_advance"}
+BOOL_KEYS = {"enabled", "stop_check", "clock_tick", "llm_review", "edit_foldback", "rewrite_churn", "adaptive", "drift_check", "lessons", "lesson_guard", "clock_tick_backoff", "deliver_review", "round_replan", "step_replan", "show_to_user", "auto_advance"}
 
 REVIEW_SYSTEM = (
     "你是 AI 编码代理的独立行为审查员。主代理看不到你的存在,你只依据给它的任务描述"
@@ -672,6 +677,8 @@ def _is_effective(state, p):
         # fail_streak 会被任意一次成功清零,结算时几乎恒 0,不能作判据;
         # 用累计失败数(total_failures 只增不清)对比快照,判"提醒后是否还有新失败"。
         return state.get("total_failures", 0) == p.get("fails_at", -1)
+    if kind == "rewrite-churn":
+        return not state.get("rewrite_churn_hit")
     if kind in ("no-output", "long-run", "edit-foldback"):
         return state["edits"] - p["edits_at"] > 0
     return (state["edits"] - p["edits_at"] > 0) or state["fail_streak"] == 0
@@ -876,6 +883,35 @@ def record_edit_hash(state, cfg, data):
     return hit
 
 
+def record_edit_churn(state, cfg, data, now):
+    """记录同文件短窗口编辑时间戳;在 rewrite_churn_window_sec 内达 rewrite_churn_count 次 → 高频重写。
+
+    针对 Issue #1 盲区:流式输出损坏后反复重写同一文件,每次内容都是新垃圾导致折返指纹永不命中,
+    且 edits 持续增长掩盖了空跑。命中后清空该文件窗口防连环刷屏。
+    """
+    win = cfg.get("rewrite_churn_window_sec", 0)
+    limit = cfg.get("rewrite_churn_count", 0)
+    if win <= 0 or limit <= 0:
+        return None
+    ti = data.get("tool_input") or data.get("toolInput") or {}
+    path = _extract_path(ti)
+    if not path:
+        return None
+    norm_p = os.path.abspath(str(path))
+    table = state.setdefault("file_edit_times", {})
+    cutoff = now - win
+    times = [ts for ts in table.get(norm_p, []) if ts >= cutoff]
+    times.append(now)
+    table[norm_p] = times[-max(limit, 16):]
+    if len(table) > 16:
+        for k in list(table)[:-16]:
+            table.pop(k, None)
+    if len(times) >= limit:
+        table[norm_p] = []
+        return (str(path)[:120], len(times))
+    return None
+
+
 def load_config():
     """默认值 ← 插件根 config.json ← ~/.zcode/ai-look-up.json ← 项目 .zcode/ai-look-up.json ← LOOKUP_* 环境变量"""
     cfg = dict(DEFAULTS)
@@ -988,6 +1024,7 @@ def new_state(sid, now):
         "reviews": 0,
         "lessons_sig": "",
         "file_hashes": {},
+        "file_edit_times": {},
         "pending_reminders": [],
         "drift_checks": 0,
         "last_drift_at": 0.0,
@@ -1831,6 +1868,10 @@ def handle_post_use(cfg, data, state, now):
             state["foldback_hit"] = True
             ti = data.get("tool_input") or data.get("toolInput") or {}
             state["foldback_path"] = (_extract_path(ti) or "?")[:120]
+        if cfg["rewrite_churn"]:
+            churn = record_edit_churn(state, cfg, data, now)
+            if churn:
+                state["rewrite_churn_hit"] = churn
     elif is_shell_tool(tool):
         cmd = extract_cmd(data)
         n = norm_cmd(cmd)
@@ -1885,6 +1926,27 @@ def handle_post_use(cfg, data, state, now):
             return emit(finalize_text(
                 state, cfg, now, "edit-foldback",
                 "文件内容折返: {p}".format(p=fb_path),
+                text))
+    # 0a-2) 同文件短窗口高频重写(抓输出损坏反复重写等折返指纹看不见的局部打转)
+    if cfg["rewrite_churn"] and state.get("rewrite_churn_hit"):
+        rc_path, rc_cnt = state["rewrite_churn_hit"]
+        state["rewrite_churn_hit"] = None
+        win_min = max(1, int(round(cfg["rewrite_churn_window_sec"] / 60.0)))
+        text = fire(
+            state, cfg, now, "rewrite-churn",
+            nudge_text(
+                state, cfg, now,
+                "文件 {p} 在 {m} 分钟内已被高频重写 {n} 次——反复覆写同一文件可能是输出损坏重做或在局部打转,"
+                "请先通读该文件当前完整内容、确认改动是否真正推进目标。".format(
+                    p=rc_path, m=win_min, n=rc_cnt),
+            ),
+            kind_cooldown(cfg, "rewrite-churn", cfg["cooldown_sec"]),
+            fail_at=fail_before,
+        )
+        if text:
+            return emit(finalize_text(
+                state, cfg, now, "rewrite-churn",
+                "同文件高频重写 {n} 次: {p}".format(n=rc_cnt, p=rc_path),
                 text))
     # 0b) 完全相同的命令原样重复(参数级,证据最强)
     if state["calls_since_reminder"] >= cfg["repeat_min_calls"]:

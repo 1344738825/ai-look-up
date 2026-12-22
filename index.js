@@ -68,6 +68,8 @@ const KEY_MAP = {
   clock_tick_minutes: 'clockTickMinutes',
   clock_tick_max_minutes: 'clockTickMaxMinutes',
   foldback_window: 'foldbackWindow',
+  rewrite_churn_window_sec: 'rewriteChurnWindowSec',
+  rewrite_churn_count: 'rewriteChurnCount',
   review_log_size: 'reviewLogSize',
   review_log_floor: 'reviewLogFloor',
   settle_after_calls: 'settleAfterCalls',
@@ -141,6 +143,10 @@ const DEFAULTS = {
   // fold-back edit detection (v0.5): file content returning to a seen state
   editFoldback: true,
   foldbackWindow: 5,
+  // same-file short-window high-frequency rewrite churn (v0.11.1, Issue #1)
+  rewriteChurn: true,
+  rewriteChurnWindowSec: 300,
+  rewriteChurnCount: 6,
   // adaptive reminder effectiveness (v0.5): effective reminders fire more often
   adaptive: true,
   // goal-drift patrol (v0.5): every N calls the reviewer checks goal alignment
@@ -551,7 +557,7 @@ function freshState() {
     reminders: 0, lastReminderAt: 0, lastFailReminderAt: 0, lastTrigger: '',
     stopBlocks: 0, promptResets: 0, lastClockTickAt: 0, clockTicks: 0,
     reviewInFlight: false, lessonsSig: '',
-    fileHashes: {}, pendingReminders: [],
+    fileHashes: {}, fileEditTimes: {}, pendingReminders: [],
     driftChecks: 0, lastDriftAt: 0, callsAtLastDrift: 0,
     clockInterval: 0,
     replanRounds: 0, callsAtReplan: 0, replans: 0,
@@ -652,6 +658,9 @@ function isEffective(state, p) {
     // failStreak is cleared by any success; compare the cumulative failure count instead
     return (state.totalFailures ?? 0) === (p.failsAt ?? -1);
   }
+  if (kind === 'rewrite-churn') {
+    return !state.rewriteChurnHit;
+  }
   if (kind === 'no-output' || kind === 'long-run' || kind === 'edit-foldback') {
     return state.edits - p.editsAt > 0;
   }
@@ -705,6 +714,36 @@ function recordEditHash(state, cfg, exec) {
     for (const k of paths.slice(0, paths.length - 16)) delete state.fileHashes[k];
   }
   return { hit, path };
+}
+
+/**
+ * Same-file short-window high-frequency rewrite detection (Issue #1):
+ * catches repeated corrupted rewrites whose MD5 never repeats and that would
+ * otherwise inflate `edits` and mask zero-progress grinding.
+ */
+function recordEditChurn(state, cfg, exec, nowMs = Date.now()) {
+  const winSec = cfg.rewriteChurnWindowSec ?? 0;
+  const limit = cfg.rewriteChurnCount ?? 0;
+  if (winSec <= 0 || limit <= 0) return null;
+  const input = exec?.input ?? exec?.arguments ?? exec?.args ?? exec?.toolInput;
+  if (!input || typeof input !== 'object') return null;
+  const rawPath = extractPath(input);
+  if (!rawPath) return null;
+  const path = String(rawPath);
+  if (!state.fileEditTimes || typeof state.fileEditTimes !== 'object') state.fileEditTimes = {};
+  const cutoff = nowMs - winSec * 1000;
+  const times = (state.fileEditTimes[path] ?? []).filter((ts) => ts >= cutoff);
+  times.push(nowMs);
+  state.fileEditTimes[path] = times.slice(-Math.max(limit, 16));
+  const paths = Object.keys(state.fileEditTimes);
+  if (paths.length > 16) {
+    for (const k of paths.slice(0, paths.length - 16)) delete state.fileEditTimes[k];
+  }
+  if (times.length >= limit) {
+    state.fileEditTimes[path] = [];
+    return { path: path.slice(0, 120), count: times.length };
+  }
+  return null;
 }
 
 function nudgeText(state, cfg, now, specific) {
@@ -1462,6 +1501,7 @@ export function apply(ctx, config) {
       if (isProductiveTool(tool)) {
         st.edits += 1;
         st.editsSinceReminder += 1;
+        let foldbackFired = false;
         if (cfg.editFoldback) {
           try {
             const res = recordEditHash(st, cfg, exec);
@@ -1472,10 +1512,28 @@ export function apply(ctx, config) {
               const text = fire(st, cfg, nowFb, 'edit-foldback', nudgeText(st, cfg, nowFb,
                 '文件 ' + res.path + ' 的内容回到了先前见过的状态——改了又改回是典型的原地打转,'
                 + '请确认这条修改路径是否还有意义。'), kindCooldown(cfg, 'edit-foldback', cfg.cooldownSec * 1000));
-              if (text) deliverOrReview(agent, st, 'edit-foldback',
-                '文件内容折返: ' + res.path, text);
+              if (text) {
+                foldbackFired = true;
+                deliverOrReview(agent, st, 'edit-foldback',
+                  '文件内容折返: ' + res.path, text);
+              }
             }
           } catch { /* fold-back detection is best-effort */ }
+        }
+        if (cfg.rewriteChurn && !foldbackFired) {
+          try {
+            const nowRc = Date.now();
+            const churn = recordEditChurn(st, cfg, exec, nowRc);
+            if (churn && cfg.enabled) {
+              const winMin = Math.max(1, Math.round(cfg.rewriteChurnWindowSec / 60));
+              const text = fire(st, cfg, nowRc, 'rewrite-churn', nudgeText(st, cfg, nowRc,
+                '文件 ' + churn.path + ' 在 ' + winMin + ' 分钟内已被高频重写 ' + churn.count
+                + ' 次——反复覆写同一文件可能是输出损坏重做或在局部打转,请先通读该文件当前完整内容、确认改动是否真正推进目标。'),
+                kindCooldown(cfg, 'rewrite-churn', cfg.cooldownSec * 1000));
+              if (text) deliverOrReview(agent, st, 'rewrite-churn',
+                '同文件高频重写 ' + churn.count + ' 次: ' + churn.path, text);
+            }
+          } catch { /* rewrite-churn detection is best-effort */ }
         }
       } else if (isShellTool(tool)) {
         const cmd = extractCmd(exec);
@@ -1679,5 +1737,5 @@ export const __test = {
   checkLessonGuard, registerLesson, lessonsLedger,
   redeemLesson, buildReviewMaterial, nonShellRepeatSig,
   isSubstantiveGoal, updateGoals, extractErr,
-  evaluateAutoPlan, takeAutoEvents,
+  evaluateAutoPlan, takeAutoEvents, recordEditChurn,
 };

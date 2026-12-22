@@ -297,8 +297,8 @@ import json as _json
 def _cfg(**over):
     c = dict(lk.DEFAULTS)
     c.update({"clock_tick": False, "drift_check": False, "llm_review": False,
-              "adaptive": False, "edit_foldback": False, "deliver_review": False,
-              "cooldown_sec": 0, "fail_cooldown_sec": 0})
+              "adaptive": False, "edit_foldback": False, "rewrite_churn": False,
+              "deliver_review": False, "cooldown_sec": 0, "fail_cooldown_sec": 0})
     c.update(over)
     return c
 
@@ -855,6 +855,18 @@ BEHAVIOR_KEYS = {
                                _eq(18), "基础 1 分钟/上限 6 → 100 分钟内退避到 6 后恒 6"),
     "foldback_window": (lambda: _p_foldback_window(5),
                         _eq(1), "窗口 5 → A→B→A 折返被识别"),
+    "rewrite_churn_count": (lambda: (
+        _count(_drive(_cfg(rewrite_churn=True, rewrite_churn_count=4, rewrite_churn_window_sec=300),
+                      [("Edit", None, False)] * 3, "brc-lo", step=10.0)[1], "高频重写"),
+        _count(_drive(_cfg(rewrite_churn=True, rewrite_churn_count=4, rewrite_churn_window_sec=300),
+                      [("Edit", None, False)] * 4, "brc-hi", step=10.0)[1], "高频重写"),
+    ), _eq((0, 1)), "阈值 4：同文件 3 次静默、第 4 次触发高频重写"),
+    "rewrite_churn_window_sec": (lambda: (
+        _count(_drive(_cfg(rewrite_churn=True, rewrite_churn_count=4, rewrite_churn_window_sec=300),
+                      [("Edit", None, False)] * 4, "brw-in", step=30.0)[1], "高频重写"),
+        _count(_drive(_cfg(rewrite_churn=True, rewrite_churn_count=4, rewrite_churn_window_sec=60),
+                      [("Edit", None, False)] * 4, "brw-out", step=30.0)[1], "高频重写"),
+    ), _eq((1, 0)), "步长 30s×4 次：窗口 300s 命中，缩到 60s 不命中"),
     "review_log_size": (lambda: _p_review_log_size(5, 1),
                         _eq(5), "floor=1 时窗口以 size(5) 为准"),
     "review_log_floor": (lambda: _p_review_log_floor(12, 40),

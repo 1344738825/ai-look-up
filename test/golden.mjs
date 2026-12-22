@@ -36,6 +36,8 @@ const KEY_MAP = {
   clock_tick_minutes: 'clockTickMinutes',
   clock_tick_max_minutes: 'clockTickMaxMinutes',
   foldback_window: 'foldbackWindow',
+  rewrite_churn_window_sec: 'rewriteChurnWindowSec',
+  rewrite_churn_count: 'rewriteChurnCount',
   review_log_size: 'reviewLogSize',
   review_log_floor: 'reviewLogFloor',
   settle_after_calls: 'settleAfterCalls',
@@ -682,6 +684,45 @@ check('v0.11 autoMaxContinues & autoEventTtlSec（turn/end 续推上限 + 刹车
     delete process.env.LOOKUP_STATE_DIR;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+check('v0.11.1 rewriteChurnCount & rewriteChurnWindowSec（同文件高频重写检测，JS 端）', () => {
+  const a = mkAgent({
+    clockTick: false, lessons: false, llmReview: false, adaptive: false,
+    editFoldback: false, rewriteChurn: true, rewriteChurnCount: 4, rewriteChurnWindowSec: 300,
+    cooldownSec: 0, stepReplanCalls: 9999,
+  });
+  for (let i = 0; i < 3; i++) a.call('Edit', { file_path: 'churn.py' });
+  assert.equal(markerCount(a.agent, '高频重写'), 0, '3 次未达阈值 4 应静默');
+  a.call('Edit', { file_path: 'churn.py' });
+  assert.equal(markerCount(a.agent, '高频重写'), 1, '第 4 次同文件修改应触发高频重写');
+
+  // 不同文件各自修改不触发
+  const b = mkAgent({
+    clockTick: false, lessons: false, llmReview: false, adaptive: false,
+    editFoldback: false, rewriteChurn: true, rewriteChurnCount: 4, rewriteChurnWindowSec: 300,
+    cooldownSec: 0, stepReplanCalls: 9999,
+  });
+  for (let i = 0; i < 5; i++) b.call('Edit', { file_path: `file_${i}.py` });
+  assert.equal(markerCount(b.agent, '高频重写'), 0, '分散修改不同文件不应触发');
+
+  // 窗口裁剪：步长 30s×4 次在 60s 窗口内不触发，在 300s 窗口内触发
+  const stOut = __test.freshState();
+  let hitOut = null;
+  for (let i = 0; i < 4; i++) {
+    hitOut = __test.recordEditChurn(
+      stOut, { rewriteChurnCount: 4, rewriteChurnWindowSec: 60 },
+      { input: { file_path: 'w.py' } }, 1000000 + i * 30000);
+  }
+  assert.equal(hitOut, null, '窗口 60s 内每次隔 30s 仅保留 ≤3 条，不应命中');
+  const stIn = __test.freshState();
+  let hitIn = null;
+  for (let i = 0; i < 4; i++) {
+    hitIn = __test.recordEditChurn(
+      stIn, { rewriteChurnCount: 4, rewriteChurnWindowSec: 300 },
+      { input: { file_path: 'w.py' } }, 1000000 + i * 30000);
+  }
+  assert.ok(hitIn && hitIn.count === 4, '窗口 300s 内 4 次应命中');
 });
 
 await Promise.all(pending);
